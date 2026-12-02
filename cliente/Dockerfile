@@ -6,4 +6,5 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 # Somente código. As chaves de cada usuário ficam no volume /dados/<usuario>.
 COPY *.py ./
+COPY testes/ ./testes/
 CMD ["sleep", "infinity"]

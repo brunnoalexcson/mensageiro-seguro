@@ -6,7 +6,7 @@ Organização dos dados (volume dados_ac, montado em /ac):
     /ac/publico/     material público: certificados das ACs, cadeia e LCRs
                      (volume pki_publica, compartilhado com cliente e proxy)
     /ac/emitidos/    cópia de cada certificado emitido, nomeado pelo número de série
-    /ac/servidor/    chave e certificado do servidor (entregues ao proxy na Etapa 3)
+    /ac/servidor/    chave e certificado do servidor (volume certs_proxy, lido pelo proxy)
     /ac/indice.json  base de certificados emitidos e revogados
 
 Regra de uso das chaves:
@@ -41,6 +41,7 @@ INTER_CERT = PUBLICO / "intermediaria.pem"
 CADEIA = PUBLICO / "cadeia.pem"              # intermediária + raiz
 RAIZ_LCR = PUBLICO / "raiz.crl.pem"
 INTER_LCR = PUBLICO / "intermediaria.crl.pem"
+LCRS = PUBLICO / "lcrs.pem"                  # raiz + intermediária, usado pelo proxy (ssl_crl)
 
 VALIDADE_RAIZ = 3650          # 10 anos
 VALIDADE_INTER = 1825         # 5 anos
@@ -170,7 +171,7 @@ def criar_raiz(forcar: bool = False) -> x509.Certificate:
     salvar_chave(chave, RAIZ_KEY, "SENHA_RAIZ")
     salvar_cert(cert, RAIZ_CERT)
     if forcar:  # PKI nova: a base antiga deixa de valer
-        for arquivo in (INTER_KEY, INTER_CERT, CADEIA, RAIZ_LCR, INTER_LCR, INDICE):
+        for arquivo in (INTER_KEY, INTER_CERT, CADEIA, RAIZ_LCR, INTER_LCR, LCRS, INDICE):
             arquivo.unlink(missing_ok=True)
         for pasta in (EMITIDOS, SERVIDOR):
             if pasta.exists():
@@ -369,6 +370,9 @@ def gerar_lcr() -> x509.CertificateRevocationList:
         construtor = construtor.add_revoked_certificate(revogado.build())
 
     lcr = construtor.sign(chave_inter, hashes.SHA256())
-    escrever(INTER_LCR, lcr.public_bytes(serialization.Encoding.PEM))
+    pem = lcr.public_bytes(serialization.Encoding.PEM)
+    escrever(INTER_LCR, pem)
+    # O proxy verifica a cadeia inteira (ssl_verify_depth 2) e exige a LCR de cada nível.
+    escrever(LCRS, RAIZ_LCR.read_bytes() + pem)
     salvar_indice(indice)
     return lcr

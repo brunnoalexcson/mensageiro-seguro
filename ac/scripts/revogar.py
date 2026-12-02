@@ -17,6 +17,7 @@ def main() -> None:
     registro = pki.revogar(args.serial, args.motivo)
     print(f"[AC] Revogado: {registro['cn']} | serial {registro['serial']} | motivo {registro['motivo']}")
     print(f"[AC] Nova LCR publicada em {pki.INTER_LCR}")
+    print("[AC] Para o proxy aplicar a nova LCR: docker compose exec proxy nginx -s reload")
 
 
 if __name__ == "__main__":

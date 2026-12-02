@@ -53,7 +53,7 @@ def main() -> None:
         erro("o certificado não foi emitido pela AC intermediária do projeto")
 
     (pasta / "certificado.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    print(f"[cliente] Certificado de {args.usuario} importado (serial {cert.serial_number:X})",
+    print(f"[cliente] Certificado de {args.usuario} importado (serial {cert.serial_number:0{2 * ((cert.serial_number.bit_length() + 7) // 8)}X})",
           file=sys.stderr)
 
 
