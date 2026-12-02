@@ -1,0 +1,2 @@
+# Força LF em todos os arquivos de texto (scripts rodam em contêineres Linux)
+* text=auto eol=lf

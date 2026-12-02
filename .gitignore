@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Segredos e material criptográfico (nunca versionar)
+# .env já está ignorado acima (seção Environments)
+*.key
+*.pem
+*.crt
+*.csr
+*.crl
+volumes/
