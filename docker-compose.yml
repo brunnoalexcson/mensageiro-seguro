@@ -4,7 +4,13 @@ services:
   ac:
     build: ./ac
     command: sleep infinity          # precisa aparecer "running" no ps
-    volumes: [dados_ac:/ac]
+    environment:                     # valores lidos do .env (fora do git)
+      SENHA_RAIZ: ${SENHA_RAIZ}
+      SENHA_INTERMEDIARIA: ${SENHA_INTERMEDIARIA}
+      SENHA_SERVIDOR: ${SENHA_SERVIDOR}
+    volumes:
+      - dados_ac:/ac
+      - pki_publica:/ac/publico      # certificados das ACs, cadeia e LCRs
     networks: [mensageiro]
 
   servidor:
@@ -26,10 +32,15 @@ services:
   cliente:
     build: ./cliente
     command: sleep infinity
+    environment:
+      SENHA_ALICE: ${SENHA_ALICE}
+      SENHA_BRUNO: ${SENHA_BRUNO}
+      SENHA_EVA: ${SENHA_EVA}
     volumes:
       - dados_alice:/dados/alice
       - dados_bruno:/dados/bruno
       - dados_eva:/dados/eva
+      - pki_publica:/pki:ro          # o cliente só lê o material público da AC
     networks: [mensageiro]
 
 networks:
@@ -41,3 +52,4 @@ volumes:
   dados_alice:
   dados_bruno:
   dados_eva:
+  pki_publica:
