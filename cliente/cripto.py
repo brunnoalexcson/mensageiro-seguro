@@ -8,6 +8,10 @@ Conteúdo:
       AES-256-GCM sob uma chave derivada da senha por scrypt.
     - Pacote de chaves públicas: montagem, assinatura e validação.
     - Validação de certificados: cadeia até a raiz do projeto, validade e LCR.
+    - Fixação de chaves no primeiro uso (TOFU).
+    - Envelope de ponta a ponta: X25519 efêmera + HKDF-SHA256 + AES-256-GCM
+      (cabeçalho como AAD) + assinatura Ed25519.
+    - Recebimento: seis verificações em ordem e proteção contra repetição.
 """
 import base64
 import datetime as dt
@@ -24,6 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
@@ -298,3 +303,203 @@ def validar_pacote(envelope: dict, usuario: str) -> dict:
         "impressao_digital": impressao_digital(ed_pub, x_pub),
         "publicado_em": pacote["publicado_em"],
     }
+
+
+# ---------------------------------------------------- fixação de chaves (TOFU)
+
+class ChaveAlterada(ErroMensageiro):
+    """As chaves publicadas de um contato diferem das fixadas no primeiro uso."""
+
+    def __init__(self, usuario: str, fixada: dict, atual: str):
+        self.usuario, self.fixada, self.atual = usuario, fixada, atual
+        super().__init__(f"as chaves de {usuario} mudaram desde o primeiro uso")
+
+
+def conferir_fixacao(cofre: Cofre, validado: dict, aceitar_troca: bool = False) -> str:
+    """Fixa a impressão digital no primeiro uso; nos seguintes, exige que seja a mesma.
+
+    As impressões ficam dentro do cofre (cifradas e autenticadas): um atacante com
+    acesso ao disco não consegue trocá-las sem a senha do usuário.
+    Retorna "fixada", "conferida" ou "substituida".
+    """
+    fixadas = cofre.conteudo.setdefault("fixadas", {})
+    usuario, atual = validado["usuario"], validado["impressao_digital"]
+    anterior = fixadas.get(usuario)
+    if anterior and anterior["impressao_digital"] == atual:
+        return "conferida"
+    if anterior and not aceitar_troca:
+        raise ChaveAlterada(usuario, anterior, atual)
+    fixadas[usuario] = {"impressao_digital": atual, "fixada_em": agora().isoformat(timespec="seconds")}
+    cofre.salvar()
+    return "substituida" if anterior else "fixada"
+
+
+# ------------------------------------------- envelope de ponta a ponta (E2EE)
+
+def info_hkdf(remetente: str, destinatario: str) -> bytes:
+    return f"{PROTOCOLO}|{remetente}|{destinatario}".encode()
+
+
+def derivar_chave_mensagem(segredo: bytes, sal: bytes, remetente: str, destinatario: str) -> bytes:
+    """HKDF-SHA256: segredo X25519 -> chave AES-256 exclusiva desta mensagem e deste par."""
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=sal,
+                info=info_hkdf(remetente, destinatario)).derive(segredo)
+
+
+def dados_assinados(cabecalho_bytes: bytes, nonce: bytes, cifrado: bytes) -> bytes:
+    """protocolo | tamanho do cabeçalho (4 bytes) | cabeçalho | nonce | cifrado.
+
+    O tamanho delimita o cabeçalho sem ambiguidade: não há outra divisão dos
+    mesmos bytes que produza um cabeçalho diferente com a mesma assinatura.
+    """
+    return (f"{PROTOCOLO}|envelope|".encode() + len(cabecalho_bytes).to_bytes(4, "big")
+            + cabecalho_bytes + nonce + cifrado)
+
+
+def montar_envelope(cofre: Cofre, destinatario: str, x25519_destinatario: X25519PublicKey,
+                    texto: str, remetente: str | None = None) -> dict:
+    """Monta o envelope cifrado e assinado (Etapa 5, passos 3 a 8).
+
+    `remetente` só é informado na simulação do ataque "falsificar" (Etapa 7),
+    em que Eva escreve "alice" no cabeçalho e assina com a própria chave.
+    """
+    remetente = remetente or cofre.usuario
+    # 3) par efêmero: novo a cada mensagem, descartado ao final desta função
+    efemera = X25519PrivateKey.generate()
+    # 4) segredo compartilhado entre a efêmera e a chave X25519 do destinatário
+    segredo = efemera.exchange(x25519_destinatario)
+    # 5) chave da mensagem
+    sal = os.urandom(16)
+    chave = derivar_chave_mensagem(segredo, sal, remetente, destinatario)
+    # 6) cabeçalho: autenticado (AAD e assinatura), mas não cifrado
+    cabecalho = {
+        "versao": 1,
+        "de": remetente,
+        "para": destinatario,
+        "id": os.urandom(16).hex(),
+        "momento": agora().isoformat(timespec="seconds"),
+        "efemera_pub": b64e(_publica_raw(efemera.public_key())),
+        "sal": b64e(sal),
+    }
+    cabecalho_bytes = canonico(cabecalho)
+    # 7) cifragem autenticada com o cabeçalho como dados associados
+    nonce = os.urandom(12)
+    cifrado = AESGCM(chave).encrypt(nonce, texto.encode("utf-8"), cabecalho_bytes)
+    # 8) assinatura do remetente sobre cabeçalho, nonce e texto CIFRADO
+    assinatura = cofre.chave_assinatura.sign(dados_assinados(cabecalho_bytes, nonce, cifrado))
+    del efemera, segredo, chave      # nada disso é gravado; só existe nesta chamada
+    return {"cabecalho": cabecalho, "nonce": b64e(nonce), "cifrado": b64e(cifrado),
+            "assinatura": b64e(assinatura)}
+
+
+# ------------------------------------------- recebimento e verificação (Etapa 6)
+
+JANELA_FUTURO = dt.timedelta(minutes=5)
+JANELA_PASSADO = dt.timedelta(days=7)
+PADRAO_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+class EnvelopeRecusado(ErroMensageiro):
+    """Envelope descartado; a mensagem é o motivo exibido ao usuário."""
+
+    def __init__(self, motivo: str, detalhe: str = ""):
+        self.motivo, self.detalhe = motivo, detalhe
+        super().__init__(motivo)
+
+
+def _ler_envelope(envelope) -> dict:
+    try:
+        cabecalho = envelope["cabecalho"]
+        momento = dt.datetime.fromisoformat(cabecalho["momento"])
+        if momento.tzinfo is None or cabecalho["versao"] != 1:
+            raise ValueError("momento sem fuso horário ou versão desconhecida")
+        if not PADRAO_ID.match(cabecalho["id"]):
+            raise ValueError("identificador inválido")
+        return {
+            "cabecalho": cabecalho,
+            "de": cabecalho["de"], "para": cabecalho["para"], "id": cabecalho["id"],
+            "momento": momento,
+            "efemera": X25519PublicKey.from_public_bytes(b64d(cabecalho["efemera_pub"])),
+            "sal": b64d(cabecalho["sal"]),
+            "nonce": b64d(envelope["nonce"]),
+            "cifrado": b64d(envelope["cifrado"]),
+            "assinatura": b64d(envelope["assinatura"]),
+        }
+    except (KeyError, TypeError, ValueError, AttributeError) as erro:
+        raise EnvelopeRecusado("envelope malformado", repr(erro))
+
+
+def abrir_envelope(cofre: Cofre, envelope: dict, obter_remetente) -> dict:
+    """Verifica e decifra um envelope, NESTA ORDEM (tabela da Etapa 6):
+
+        1. o destinatário do cabeçalho é o próprio usuário     -> envelope redirecionado
+        2. o pacote do remetente é válido e confere com o fixado -> chave trocada, revogação
+        3. a assinatura Ed25519 confere                         -> falsificação, adulteração
+        4. o carimbo de tempo está na janela aceita             -> mensagem antiga reapresentada
+        5. o identificador ainda não foi recebido               -> repetição (replay)
+        6. a decifragem AES-GCM, com o cabeçalho como AAD        -> adulteração
+
+    A assinatura é conferida ANTES de decifrar: envelopes forjados são descartados
+    sem gastar processamento e a decifragem não vira oráculo para um atacante.
+
+    `obter_remetente(usuario)` devolve as chaves validadas do remetente (ver
+    validar_pacote) ou lança ErroMensageiro. Em caso de sucesso, o identificador
+    e a mensagem são registrados no cofre; quem chama deve executar cofre.salvar().
+    """
+    e = _ler_envelope(envelope)
+
+    # 1) destinatário
+    if e["para"] != cofre.usuario:
+        raise EnvelopeRecusado("destinatário não confere",
+                               f"cabeçalho para={e['para']!r}, usuário={cofre.usuario!r}")
+    # 2) remetente: cadeia, validade, LCR e chave fixada
+    try:
+        remetente = obter_remetente(e["de"])
+    except ErroMensageiro as erro:
+        raise EnvelopeRecusado(f"remetente não verificado ({erro})", repr(erro))
+    # 3) assinatura Ed25519 sobre cabeçalho, nonce e cifrado
+    cabecalho_bytes = canonico(e["cabecalho"])
+    try:
+        remetente["ed25519"].verify(e["assinatura"],
+                                    dados_assinados(cabecalho_bytes, e["nonce"], e["cifrado"]))
+    except InvalidSignature:
+        raise EnvelopeRecusado("assinatura inválida", "Ed25519 não confere com a chave do remetente")
+    # 4) janela de tempo
+    instante = agora()
+    if e["momento"] > instante + JANELA_FUTURO:
+        raise EnvelopeRecusado("carimbo de tempo no futuro", e["momento"].isoformat())
+    if e["momento"] < instante - JANELA_PASSADO:
+        raise EnvelopeRecusado("mensagem antiga demais", e["momento"].isoformat())
+    # 5) repetição
+    recebidos = cofre.conteudo.setdefault("recebidos", {})
+    if e["id"] in recebidos:
+        raise EnvelopeRecusado("mensagem repetida", f"id já recebido em {recebidos[e['id']]}")
+    # 6) decifragem autenticada
+    segredo = cofre.chave_troca.exchange(e["efemera"])
+    chave = derivar_chave_mensagem(segredo, e["sal"], e["de"], e["para"])
+    try:
+        texto = AESGCM(chave).decrypt(e["nonce"], e["cifrado"], cabecalho_bytes).decode("utf-8")
+    except (InvalidTag, UnicodeDecodeError) as erro:
+        raise EnvelopeRecusado("falha na decifragem (conteúdo adulterado)", repr(erro))
+    finally:
+        del segredo, chave        # a chave derivada não sobrevive a esta função
+
+    # Registro de identificadores: só é preciso lembrar os que ainda caberiam na
+    # janela de tempo; os mais antigos já seriam recusados pela verificação 4.
+    limite = instante - JANELA_PASSADO - JANELA_FUTURO
+    for antigo in [i for i, m in recebidos.items() if dt.datetime.fromisoformat(m) < limite]:
+        del recebidos[antigo]
+    recebidos[e["id"]] = e["cabecalho"]["momento"]
+    mensagem = {"id": e["id"], "de": e["de"], "momento": e["cabecalho"]["momento"], "texto": texto,
+                "recebido_em": instante.isoformat(timespec="seconds")}
+    cofre.conteudo.setdefault("mensagens", []).append(mensagem)
+    return mensagem
+
+
+def impressao_digital_bruta(envelope_pacote: dict) -> str | None:
+    """Impressão digital das chaves de um pacote, mesmo que ele seja inválido."""
+    try:
+        pacote = envelope_pacote["pacote"]
+        return impressao_digital(b64d(pacote["ed25519"]), b64d(pacote["x25519"]))
+    except (KeyError, TypeError, ValueError):
+        return None

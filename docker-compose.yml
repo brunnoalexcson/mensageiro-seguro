@@ -47,6 +47,9 @@ services:
       - dados_bruno:/dados/bruno
       - dados_eva:/dados/eva
       - pki_publica:/pki:ro          # o cliente só lê o material público da AC
+      # SIMULAÇÃO de servidor comprometido (Etapa 7): usado apenas pelos cenários
+      # de ataque que exigem ler ou alterar o banco do servidor.
+      - dados_servidor:/servidor-invadido
     networks: [mensageiro]
 
 networks:

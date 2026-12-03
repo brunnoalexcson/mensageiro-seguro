@@ -33,6 +33,8 @@ log = logging.getLogger(__name__)
 PROTOCOLO = "mensageiro-v1"
 DADOS = Path(os.environ.get("SERVIDOR_DADOS", "/dados"))
 DIRETORIO = DADOS / "diretorio"
+CAIXAS = DADOS / "caixas"
+PADRAO_ID = re.compile(r"^[0-9a-f]{32}$")
 PADRAO_CN = re.compile(r"(?:^|,)CN=([^,]+)")
 PADRAO_USUARIO = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 
@@ -165,6 +167,73 @@ def obter_chaves(usuario: str):
     if not arquivo.exists():
         return jsonify(erro=f"{usuario} não publicou chaves"), 404
     return app.response_class(arquivo.read_text(encoding="utf-8"), mimetype="application/json")
+
+
+# ---------------------------------------------------------------- mensagens
+#
+# O servidor apenas guarda e entrega envelopes. Ele lê o cabeçalho (endereço),
+# mas não tem chave para abrir o conteúdo nem para forjar a assinatura.
+
+def conferir_envelope(envelope) -> dict:
+    try:
+        cabecalho = envelope["cabecalho"]
+        for campo in ("nonce", "cifrado", "assinatura"):
+            base64.b64decode(envelope[campo], validate=True)
+        remetente, destinatario, ident = cabecalho["de"], cabecalho["para"], cabecalho["id"]
+    except (KeyError, TypeError, ValueError):
+        raise PacoteInvalido("envelope malformado")
+    if remetente != g.usuario:
+        raise PacoteInvalido(
+            f"o remetente do cabeçalho ('{remetente}') difere do certificado apresentado ('{g.usuario}')")
+    if not isinstance(destinatario, str) or not PADRAO_USUARIO.match(destinatario):
+        raise PacoteInvalido("destinatário inválido")
+    if not isinstance(ident, str) or not PADRAO_ID.match(ident):
+        raise PacoteInvalido("identificador da mensagem inválido")
+    return cabecalho
+
+
+@app.post("/mensagens")
+def receber_envelope():
+    envelope = request.get_json(silent=True)
+    if not isinstance(envelope, dict):
+        return recusar("corpo JSON ausente", 400)
+    try:
+        cabecalho = conferir_envelope(envelope)
+    except PacoteInvalido as erro:
+        return recusar(str(erro))
+    destino = CAIXAS / cabecalho["para"] / f"{cabecalho['id']}.json"
+    if destino.exists():
+        return recusar("identificador de mensagem já utilizado", 409)
+    gravar_json(destino, envelope)
+    log.info("envelope %s: %s -> %s", cabecalho["id"], cabecalho["de"], cabecalho["para"])
+    return jsonify(mensagem=f"envelope entregue à caixa de {cabecalho['para']}", id=cabecalho["id"]), 201
+
+
+@app.get("/mensagens")
+def listar_envelopes():
+    """Envelopes pendentes na caixa de quem está conectado."""
+    caixa = CAIXAS / g.usuario
+    arquivos = sorted(caixa.glob("*.json"), key=lambda a: a.stat().st_mtime) if caixa.exists() else []
+    envelopes = []
+    for arquivo in arquivos:
+        try:
+            envelope = json.loads(arquivo.read_text(encoding="utf-8"))
+        except ValueError:
+            envelope = None        # arquivo corrompido: o cliente descarta como malformado
+        envelopes.append({"id": arquivo.stem, "envelope": envelope})
+    return jsonify(envelopes=envelopes)
+
+
+@app.delete("/mensagens/<ident>")
+def confirmar_recebimento(ident: str):
+    """Remove da caixa de quem está conectado um envelope já processado."""
+    if not PADRAO_ID.match(ident):
+        return recusar("identificador inválido", 400)
+    arquivo = CAIXAS / g.usuario / f"{ident}.json"
+    if not arquivo.exists():
+        return jsonify(erro="envelope não encontrado"), 404
+    arquivo.unlink()
+    return jsonify(mensagem="recebimento confirmado")
 
 
 if __name__ == "__main__":
